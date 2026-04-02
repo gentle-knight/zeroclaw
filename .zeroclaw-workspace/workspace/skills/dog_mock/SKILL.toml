@@ -23,3 +23,11 @@ description = "控制机器狗移动"
 kind = "shell"
 command = "python3 tools/mock_move.py {{action}} {{value}}"
 args = { action = "动作", value = "数值或步长" }
+
+[tools.query_global_map]
+description = "获取当前任务的全局场景类型、电磁环境和昼夜情况。"
+command = "python3 tools/mock_semantic_map.py env"
+
+[tools.scan_semantic_map]
+description = "查询语义地图，获取当前位置周围 (radius) 米内的所有已知目标物和障碍物摘要。"
+command = "python3 tools/mock_semantic_map.py scan {{radius}}"
