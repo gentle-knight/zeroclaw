@@ -1,13 +1,61 @@
 use super::traits::{Tool, ToolResult};
-use crate::config::{DelegateAgentConfig, SwarmConfig, SwarmStrategy};
-use crate::providers::{self, Provider};
+use super::ArcToolRef;
+use crate::agent::loop_::run_tool_call_loop;
+use crate::agent::prompt::{PromptContext, SystemPromptBuilder};
+use crate::config::{DelegateAgentConfig, DelegateToolConfig, MultimodalConfig, SwarmConfig, SwarmStrategy};
+use crate::observability::NoopObserver;
+use crate::providers::{self, ChatMessage, Provider};
 use crate::security::SecurityPolicy;
 use crate::security::policy::ToolOperation;
 use async_trait::async_trait;
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+
+/// When set to `0`, skip printing each swarm sequential agent output to stderr.
+const ENV_SWARM_PRINT_STEPS: &str = "ZEROCLAW_SWARM_PRINT_STEPS";
+
+fn print_sequential_swarm_agent_output(agent_name: &str, output: &str) {
+    if std::env::var(ENV_SWARM_PRINT_STEPS)
+        .ok()
+        .as_deref()
+        == Some("0")
+    {
+        return;
+    }
+    let mut err = std::io::stderr().lock();
+    let _ = writeln!(err);
+    let _ = writeln!(
+        err,
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    );
+    let _ = writeln!(err, "[swarm sequential] agent: {agent_name}");
+    let _ = writeln!(
+        err,
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    );
+    let _ = write!(err, "{output}");
+    if !output.is_empty() && !output.ends_with('\n') {
+        let _ = writeln!(err);
+    }
+    let _ = writeln!(
+        err,
+        "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
+    );
+    let _ = writeln!(err);
+    let _ = err.flush();
+}
+
+/// Shared context so swarm sub-agents with `agentic = true` can run the same tool loop as `delegate`.
+pub struct SwarmAgenticSupport {
+    pub parent_tools: super::DelegateParentToolsHandle,
+    pub workspace_dir: PathBuf,
+    pub delegate_config: DelegateToolConfig,
+    pub multimodal_config: MultimodalConfig,
+}
 
 /// Default timeout for individual agent calls within a swarm.
 const SWARM_AGENT_TIMEOUT_SECS: u64 = 120;
@@ -20,6 +68,7 @@ pub struct SwarmTool {
     security: Arc<SecurityPolicy>,
     fallback_credential: Option<String>,
     provider_runtime_options: providers::ProviderRuntimeOptions,
+    agentic_support: Option<SwarmAgenticSupport>,
 }
 
 impl SwarmTool {
@@ -29,6 +78,7 @@ impl SwarmTool {
         fallback_credential: Option<String>,
         security: Arc<SecurityPolicy>,
         provider_runtime_options: providers::ProviderRuntimeOptions,
+        agentic_support: Option<SwarmAgenticSupport>,
     ) -> Self {
         Self {
             swarms: Arc::new(swarms),
@@ -36,6 +86,7 @@ impl SwarmTool {
             security,
             fallback_credential,
             provider_runtime_options,
+            agentic_support,
         }
     }
 
@@ -64,6 +115,72 @@ impl SwarmTool {
         })
     }
 
+    /// Build system prompt for an agentic swarm sub-agent (mirrors `DelegateTool::build_enriched_system_prompt`).
+    fn build_enriched_system_prompt(
+        agent_config: &DelegateAgentConfig,
+        sub_tools: &[Box<dyn Tool>],
+        workspace_dir: &Path,
+    ) -> Option<String> {
+        let skills_dir = agent_config
+            .skills_directory
+            .as_ref()
+            .filter(|s| !s.trim().is_empty())
+            .map(|dir| workspace_dir.join(dir))
+            .unwrap_or_else(|| crate::skills::skills_dir(workspace_dir));
+        let skills = crate::skills::load_skills_from_directory(&skills_dir, false);
+
+        let has_shell = sub_tools.iter().any(|t| t.name() == "shell");
+        let shell_policy = if has_shell {
+            "## Shell Policy\n\n\
+             - Prefer non-destructive commands. Use `trash` over `rm` where possible.\n\
+             - Do not run commands that exfiltrate data or modify system-critical paths.\n\
+             - Avoid interactive commands that block on stdin.\n\
+             - Quote paths that may contain spaces."
+                .to_string()
+        } else {
+            String::new()
+        };
+
+        let ctx = PromptContext {
+            workspace_dir,
+            model_name: &agent_config.model,
+            tools: sub_tools,
+            skills: &skills,
+            skills_prompt_mode: crate::config::SkillsPromptInjectionMode::Full,
+            identity_config: None,
+            dispatcher_instructions: "",
+            tool_descriptions: None,
+            security_summary: None,
+            autonomy_level: crate::security::AutonomyLevel::default(),
+        };
+
+        let builder = SystemPromptBuilder::default()
+            .add_section(Box::new(crate::agent::prompt::ToolsSection))
+            .add_section(Box::new(crate::agent::prompt::SafetySection))
+            .add_section(Box::new(crate::agent::prompt::SkillsSection))
+            .add_section(Box::new(crate::agent::prompt::WorkspaceSection))
+            .add_section(Box::new(crate::agent::prompt::DateTimeSection));
+
+        let mut enriched = builder.build(&ctx).unwrap_or_default();
+
+        if !shell_policy.is_empty() {
+            enriched.push_str(&shell_policy);
+            enriched.push_str("\n\n");
+        }
+
+        if let Some(operator_prompt) = agent_config.system_prompt.as_ref() {
+            enriched.push_str(operator_prompt);
+            enriched.push('\n');
+        }
+
+        let trimmed = enriched.trim().to_string();
+        if trimmed.is_empty() {
+            None
+        } else {
+            Some(trimmed)
+        }
+    }
+
     async fn call_agent(
         &self,
         agent_name: &str,
@@ -71,6 +188,12 @@ impl SwarmTool {
         prompt: &str,
         timeout_secs: u64,
     ) -> Result<String, String> {
+        if agent_config.agentic {
+            return self
+                .call_agent_agentic(agent_name, agent_config, prompt)
+                .await;
+        }
+
         let provider = self
             .create_provider_for_agent(agent_config, agent_name)
             .map_err(|r| r.error.unwrap_or_default())?;
@@ -99,6 +222,122 @@ impl SwarmTool {
             Ok(Err(e)) => Err(format!("Agent '{agent_name}' failed: {e}")),
             Err(_) => Err(format!(
                 "Agent '{agent_name}' timed out after {timeout_secs}s"
+            )),
+        }
+    }
+
+    async fn call_agent_agentic(
+        &self,
+        agent_name: &str,
+        agent_config: &DelegateAgentConfig,
+        full_prompt: &str,
+    ) -> Result<String, String> {
+        let Some(support) = self.agentic_support.as_ref() else {
+            return Err(format!(
+                "Agent '{agent_name}' is agentic but swarm tool has no parent tool registry; \
+                 configure [agents] so delegate/swarm can share tools"
+            ));
+        };
+
+        if agent_config.allowed_tools.is_empty() {
+            return Err(format!(
+                "Agent '{agent_name}' has agentic=true but allowed_tools is empty"
+            ));
+        }
+
+        let allowed: HashSet<&str> = agent_config
+            .allowed_tools
+            .iter()
+            .map(|name| name.trim())
+            .filter(|name| !name.is_empty())
+            .collect();
+
+        let sub_tools: Vec<Box<dyn Tool>> = {
+            let parent_tools = support.parent_tools.read();
+            parent_tools
+                .iter()
+                .filter(|tool| allowed.contains(tool.name()))
+                .filter(|tool| tool.name() != "delegate" && tool.name() != "swarm")
+                .map(|tool| Box::new(ArcToolRef(tool.clone())) as Box<dyn Tool>)
+                .collect()
+        };
+
+        if sub_tools.is_empty() {
+            return Err(format!(
+                "Agent '{agent_name}' has no executable tools after filtering allowlist ({})",
+                agent_config.allowed_tools.join(", ")
+            ));
+        }
+
+        let provider = self
+            .create_provider_for_agent(agent_config, agent_name)
+            .map_err(|r| r.error.unwrap_or_default())?;
+
+        let enriched_system_prompt = Self::build_enriched_system_prompt(
+            agent_config,
+            &sub_tools,
+            &support.workspace_dir,
+        );
+
+        let mut history = Vec::new();
+        if let Some(system_prompt) = enriched_system_prompt.as_ref() {
+            history.push(ChatMessage::system(system_prompt.clone()));
+        }
+        history.push(ChatMessage::user(full_prompt.to_string()));
+
+        let noop_observer = NoopObserver;
+        let temperature = agent_config.temperature.unwrap_or(0.7);
+
+        let agentic_timeout_secs = agent_config
+            .agentic_timeout_secs
+            .unwrap_or(support.delegate_config.agentic_timeout_secs);
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(agentic_timeout_secs),
+            run_tool_call_loop(
+                provider.as_ref(),
+                &mut history,
+                &sub_tools,
+                &noop_observer,
+                &agent_config.provider,
+                &agent_config.model,
+                temperature,
+                true,
+                None,
+                "swarm",
+                None,
+                &support.multimodal_config,
+                agent_config.max_iterations,
+                None,
+                None,
+                None,
+                &[],
+                &[],
+                None,
+                None,
+                &crate::config::PacingConfig::default(),
+                0,
+                0,
+                None,
+            ),
+        )
+        .await;
+
+        match result {
+            Ok(Ok(response)) => {
+                let rendered = if response.trim().is_empty() {
+                    "[Empty response]".to_string()
+                } else {
+                    response
+                };
+                Ok(format!(
+                    "[Agent '{agent_name}' ({}/{}, agentic)]\n{rendered}",
+                    agent_config.provider, agent_config.model
+                ))
+            }
+            Ok(Err(e)) => Err(format!("Agent '{agent_name}' failed: {e}")),
+            Err(_) => Err(format!(
+                "Agent '{agent_name}' timed out after {agentic_timeout_secs}s"
             )),
         }
     }
@@ -141,6 +380,7 @@ impl SwarmTool {
                 .await
             {
                 Ok(output) => {
+                    print_sequential_swarm_agent_output(agent_name, &output);
                     results.push(format!(
                         "[{agent_name} ({}/{})] {output}",
                         agent_config.provider, agent_config.model
@@ -636,6 +876,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         assert_eq!(tool.name(), "swarm");
         let schema = tool.parameters_schema();
@@ -656,6 +897,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         assert!(!tool.description().is_empty());
     }
@@ -668,6 +910,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let schema = tool.parameters_schema();
         let desc = schema["properties"]["swarm"]["description"]
@@ -684,6 +927,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let schema = tool.parameters_schema();
         let desc = schema["properties"]["swarm"]["description"]
@@ -700,6 +944,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "nonexistent", "prompt": "test"}))
@@ -717,6 +962,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool.execute(json!({"prompt": "test"})).await;
         assert!(result.is_err());
@@ -730,6 +976,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool.execute(json!({"swarm": "pipeline"})).await;
         assert!(result.is_err());
@@ -743,6 +990,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "  ", "prompt": "test"}))
@@ -760,6 +1008,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "pipeline", "prompt": "  "}))
@@ -788,6 +1037,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "broken", "prompt": "test"}))
@@ -816,6 +1066,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "empty", "prompt": "test"}))
@@ -837,6 +1088,7 @@ mod tests {
             None,
             readonly,
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "pipeline", "prompt": "test"}))
@@ -864,6 +1116,7 @@ mod tests {
             None,
             limited,
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "pipeline", "prompt": "test"}))
@@ -899,6 +1152,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "seq", "prompt": "test"}))
@@ -927,6 +1181,7 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "par", "prompt": "test"}))
@@ -955,11 +1210,64 @@ mod tests {
             None,
             test_security(),
             providers::ProviderRuntimeOptions::default(),
+            None,
         );
         let result = tool
             .execute(json!({"swarm": "rout", "prompt": "test"}))
             .await
             .unwrap();
         assert!(!result.success);
+    }
+
+    #[tokio::test]
+    async fn sequential_agentic_without_agentic_support_returns_error() {
+        let mut agents = HashMap::new();
+        agents.insert(
+            "agentic_only".to_string(),
+            DelegateAgentConfig {
+                provider: "ollama".to_string(),
+                model: "llama3".to_string(),
+                system_prompt: Some("exec".to_string()),
+                api_key: None,
+                temperature: None,
+                max_depth: 3,
+                agentic: true,
+                allowed_tools: vec!["shell".to_string()],
+                max_iterations: 3,
+                timeout_secs: None,
+                agentic_timeout_secs: None,
+                skills_directory: None,
+                memory_namespace: None,
+            },
+        );
+        let mut swarms = HashMap::new();
+        swarms.insert(
+            "solo".to_string(),
+            SwarmConfig {
+                agents: vec!["agentic_only".to_string()],
+                strategy: SwarmStrategy::Sequential,
+                router_prompt: None,
+                description: None,
+                timeout_secs: 60,
+            },
+        );
+        let tool = SwarmTool::new(
+            swarms,
+            agents,
+            None,
+            test_security(),
+            providers::ProviderRuntimeOptions::default(),
+            None,
+        );
+        let result = tool
+            .execute(json!({"swarm": "solo", "prompt": "task"}))
+            .await
+            .unwrap();
+        assert!(!result.success);
+        let err = result.error.unwrap();
+        assert!(
+            err.contains("parent tool registry"),
+            "unexpected error: {err}"
+        );
     }
 }

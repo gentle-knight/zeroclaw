@@ -200,7 +200,7 @@ pub use sop_approve::SopApproveTool;
 pub use sop_execute::SopExecuteTool;
 pub use sop_list::SopListTool;
 pub use sop_status::SopStatusTool;
-pub use swarm::SwarmTool;
+pub use swarm::{SwarmAgenticSupport, SwarmTool};
 pub use text_browser::TextBrowserTool;
 pub use tool_search::ToolSearchTool;
 pub use traits::Tool;
@@ -310,10 +310,15 @@ pub fn default_tools_with_runtime(
 /// Converts each skill's `[[tools]]` entries into callable `Tool` implementations
 /// and appends them to the registry. Skill tools that would shadow a built-in tool
 /// name are skipped with a warning.
+///
+/// When `delegate_handle` is set, each new skill tool is also pushed to the shared
+/// parent-tools list so agentic `delegate` / `swarm` sub-agents can resolve
+/// allowlisted names (e.g. `my_skill.my_tool`).
 pub fn register_skill_tools(
     tools_registry: &mut Vec<Box<dyn Tool>>,
     skills: &[crate::skills::Skill],
     security: Arc<SecurityPolicy>,
+    delegate_handle: Option<&DelegateParentToolsHandle>,
 ) {
     let skill_tools = crate::skills::skills_to_tools(skills, security);
     let existing_names: std::collections::HashSet<String> = tools_registry
@@ -326,6 +331,10 @@ pub fn register_skill_tools(
                 "Skill tool '{}' shadows built-in tool, skipping",
                 tool.name()
             );
+        } else if let Some(handle) = delegate_handle {
+            let arc: Arc<dyn Tool> = Arc::from(tool);
+            handle.write().push(Arc::clone(&arc));
+            tools_registry.push(Box::new(ArcToolRef(arc)));
         } else {
             tools_registry.push(tool);
         }
@@ -932,28 +941,33 @@ pub fn all_tools_with_runtime(
         api_path: root_config.api_path.clone(),
     };
 
-    let delegate_handle: Option<DelegateParentToolsHandle> = if agents.is_empty() {
-        None
-    } else {
-        let delegate_agents: HashMap<String, DelegateAgentConfig> = agents
-            .iter()
-            .map(|(name, cfg)| (name.clone(), cfg.clone()))
-            .collect();
-        let parent_tools = Arc::new(RwLock::new(tool_arcs.clone()));
-        let delegate_tool = DelegateTool::new_with_options(
-            delegate_agents,
-            delegate_fallback_credential.clone(),
-            security.clone(),
-            provider_runtime_options.clone(),
-        )
-        .with_parent_tools(Arc::clone(&parent_tools))
-        .with_multimodal_config(root_config.multimodal.clone())
-        .with_delegate_config(root_config.delegate.clone())
-        .with_workspace_dir(workspace_dir.to_path_buf())
-        .with_memory(memory.clone());
-        tool_arcs.push(Arc::new(delegate_tool));
-        Some(parent_tools)
-    };
+    let delegate_handle: Option<DelegateParentToolsHandle> =
+        if agents.is_empty() && root_config.swarms.is_empty() {
+            None
+        } else if !agents.is_empty() {
+            let delegate_agents: HashMap<String, DelegateAgentConfig> = agents
+                .iter()
+                .map(|(name, cfg)| (name.clone(), cfg.clone()))
+                .collect();
+            let parent_tools = Arc::new(RwLock::new(tool_arcs.clone()));
+            let delegate_tool = DelegateTool::new_with_options(
+                delegate_agents,
+                delegate_fallback_credential.clone(),
+                security.clone(),
+                provider_runtime_options.clone(),
+            )
+            .with_parent_tools(Arc::clone(&parent_tools))
+            .with_multimodal_config(root_config.multimodal.clone())
+            .with_delegate_config(root_config.delegate.clone())
+            .with_workspace_dir(workspace_dir.to_path_buf())
+            .with_memory(memory.clone());
+            tool_arcs.push(Arc::new(delegate_tool));
+            Some(parent_tools)
+        } else {
+            // Swarms without [agents] (unusual): still allocate parent tools for agentic swarm steps.
+            let parent_tools = Arc::new(RwLock::new(tool_arcs.clone()));
+            Some(parent_tools)
+        };
 
     // Add swarm tool when swarms are configured
     if !root_config.swarms.is_empty() {
@@ -961,12 +975,19 @@ pub fn all_tools_with_runtime(
             .iter()
             .map(|(name, cfg)| (name.clone(), cfg.clone()))
             .collect();
+        let agentic_support = delegate_handle.as_ref().map(|h| SwarmAgenticSupport {
+            parent_tools: Arc::clone(h),
+            workspace_dir: workspace_dir.to_path_buf(),
+            delegate_config: root_config.delegate.clone(),
+            multimodal_config: root_config.multimodal.clone(),
+        });
         tool_arcs.push(Arc::new(SwarmTool::new(
             root_config.swarms.clone(),
             swarm_agents,
             delegate_fallback_credential,
             security.clone(),
             provider_runtime_options,
+            agentic_support,
         )));
     }
 

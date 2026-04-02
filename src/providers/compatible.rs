@@ -838,6 +838,79 @@ struct StreamToolCallAccumulator {
     arguments: String,
 }
 
+/// Streaming tool-call argument deltas sometimes end before the JSON closes (long `prompt`
+/// strings). If serde fails, recover `swarm` + `prompt` for the `swarm` tool so execution
+/// does not fall back to `{}` and lose required fields.
+fn try_repair_truncated_tool_arguments(name: &str, raw: &str) -> Option<String> {
+    if serde_json::from_str::<serde_json::Value>(raw).is_ok() {
+        return None;
+    }
+    if name == "swarm" {
+        return repair_swarm_tool_arguments_truncated(raw);
+    }
+    None
+}
+
+fn repair_swarm_tool_arguments_truncated(raw: &str) -> Option<String> {
+    let swarm = extract_json_object_string_value(raw, "swarm", false)?;
+    let prompt = extract_json_object_string_value(raw, "prompt", true).unwrap_or_default();
+    let obj = serde_json::json!({
+        "swarm": swarm,
+        "prompt": prompt,
+    });
+    Some(obj.to_string())
+}
+
+/// Read a JSON string value for `key` after `"key":`. If `allow_truncated`, and there is no
+/// closing `"`, consume the rest of `raw` as the string value (for incomplete streamed JSON).
+fn extract_json_object_string_value(raw: &str, key: &str, allow_truncated: bool) -> Option<String> {
+    let key_pat = format!("\"{key}\"");
+    let start = raw.find(&key_pat)?;
+    let mut rest = raw[start + key_pat.len()..].trim_start();
+    if !rest.starts_with(':') {
+        return None;
+    }
+    rest = rest[1..].trim_start();
+    if !rest.starts_with('"') {
+        return None;
+    }
+    rest = &rest[1..];
+    let mut out = String::new();
+    let mut escaped = false;
+    let mut chars = rest.chars().peekable();
+    while let Some(c) = chars.next() {
+        if escaped {
+            match c {
+                'n' => out.push('\n'),
+                'r' => out.push('\r'),
+                't' => out.push('\t'),
+                '"' => out.push('"'),
+                '\\' => out.push('\\'),
+                '/' => out.push('/'),
+                _ => {
+                    out.push('\\');
+                    out.push(c);
+                }
+            }
+            escaped = false;
+            continue;
+        }
+        if c == '\\' {
+            escaped = true;
+            continue;
+        }
+        if c == '"' {
+            return Some(out);
+        }
+        out.push(c);
+    }
+    if allow_truncated {
+        Some(out)
+    } else {
+        None
+    }
+}
+
 impl StreamToolCallAccumulator {
     fn apply_delta(&mut self, delta: &StreamToolCallDelta) {
         if let Some(id) = delta.id.as_ref().filter(|value| !value.is_empty()) {
@@ -872,17 +945,23 @@ impl StreamToolCallAccumulator {
         } else {
             self.arguments
         };
-        let normalized_arguments = if serde_json::from_str::<serde_json::Value>(&arguments).is_ok()
-        {
-            arguments
-        } else {
-            tracing::warn!(
-                function = %name,
-                arguments = %arguments,
-                "Invalid JSON in streamed native tool-call arguments, using empty object"
-            );
-            "{}".to_string()
-        };
+        let normalized_arguments =
+            if serde_json::from_str::<serde_json::Value>(&arguments).is_ok() {
+                arguments
+            } else if let Some(fixed) = try_repair_truncated_tool_arguments(&name, &arguments) {
+                tracing::info!(
+                    function = %name,
+                    "Repaired truncated streamed native tool-call arguments"
+                );
+                fixed
+            } else {
+                tracing::warn!(
+                    function = %name,
+                    arguments = %arguments,
+                    "Invalid JSON in streamed native tool-call arguments, using empty object"
+                );
+                "{}".to_string()
+            };
 
         Some(ProviderToolCall {
             id: self.id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string()),
@@ -2486,6 +2565,20 @@ mod tests {
     fn creates_without_key() {
         let p = make_provider("test", "https://example.com", None);
         assert!(p.credential.is_none());
+    }
+
+    #[test]
+    fn repair_truncated_sw_streamed_swarm_arguments() {
+        let truncated = concat!(
+            r#"{"swarm":"dog_mission","prompt":"任务：自主搜索人物目标。"#,
+            r#"\n\n要求：\n1. 规划一条覆盖尽可能大的搜索路线，优先避开明显障碍物和死胡同。\n2"#
+        );
+        let fixed = super::repair_swarm_tool_arguments_truncated(truncated).expect("repair");
+        let v: serde_json::Value = serde_json::from_str(&fixed).unwrap();
+        assert_eq!(v["swarm"], "dog_mission");
+        let prompt = v["prompt"].as_str().unwrap();
+        assert!(prompt.contains("规划一条覆盖"));
+        assert!(prompt.ends_with("\\n2") || prompt.contains('2'));
     }
 
     #[test]

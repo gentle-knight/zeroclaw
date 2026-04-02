@@ -1,0 +1,25 @@
+[skill]
+name = "dog_mock"
+description = "Mock machine-dog vision, ranging, and motion for Plan/Execute testing."
+version = "0.1.0"
+tags = ["robot", "mock"]
+
+[[tools]]
+name = "vision_search"
+description = "视觉搜索前方的目标"
+kind = "shell"
+command = "python3 tools/mock_vision.py {{target}}"
+args = { target = "搜救目标名称" }
+
+[[tools]]
+name = "get_distance"
+description = "获取正前方障碍物的距离(米)"
+kind = "shell"
+command = "python3 tools/mock_distance.py"
+
+[[tools]]
+name = "move_dog"
+description = "控制机器狗移动"
+kind = "shell"
+command = "python3 tools/mock_move.py {{action}} {{value}}"
+args = { action = "动作", value = "数值或步长" }

@@ -3695,7 +3695,12 @@ pub async fn run(
 
     // Register skill-defined tools as callable tool specs in the tool registry
     // so the LLM can invoke them via native function calling, not just XML prompts.
-    tools::register_skill_tools(&mut tools_registry, &skills, security.clone());
+    tools::register_skill_tools(
+        &mut tools_registry,
+        &skills,
+        security.clone(),
+        delegate_handle.as_ref(),
+    );
 
     let mut tool_descs: Vec<(&str, &str)> = vec![
         (
@@ -4619,7 +4624,12 @@ pub async fn process_message(
     let skills = crate::skills::load_skills_with_config(&config.workspace_dir, &config);
 
     // Register skill-defined tools as callable tool specs (process_message path).
-    tools::register_skill_tools(&mut tools_registry, &skills, security.clone());
+    tools::register_skill_tools(
+        &mut tools_registry,
+        &skills,
+        security.clone(),
+        delegate_handle_pm.as_ref(),
+    );
 
     let mut tool_descs: Vec<(&str, &str)> = vec![
         ("shell", "Execute terminal commands."),
